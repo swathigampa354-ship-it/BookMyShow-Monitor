@@ -12,8 +12,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -25,6 +27,7 @@ from .parse import BASE, MovieRef
 
 log = logging.getLogger("bms")
 API_URL = f"{BASE}/api/movies-data/v4/showtimes-by-event/primary-dynamic"
+API_V5_URL = f"{BASE}/api/movies-data/v5/showtimes-by-event/primary-dynamic"
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
 PROFILE_DIR = DATA_DIR / "browser-profile"
 
@@ -39,12 +42,17 @@ class Fetched:
     via: str  # http | browser
 
 
+def _bms_id() -> str:
+    return f"1.{random.randint(100_000_000, 999_999_999)}.{int(time.time() * 1000)}"
+
+
 def _api_request(event_code: str, date_code: str, city: str, region_override: str = "") -> tuple[dict, dict]:
     rc, rslug, lat, lon, gh = parse.region_for(city, region_override)
     headers = {
         "User-Agent": UA, "Accept": "application/json, text/plain, */*", "Accept-Language": "en-IN,en;q=0.9",
         "Referer": f"{BASE}/movies/{rslug}/buytickets/{event_code}/",
-        "x-app-code": "WEB", "x-region-code": rc, "x-region-slug": rslug, "x-geohash": gh,
+        "x-app-code": "WEB", "x-platform-code": "WEB", "x-platform": "WEB", "x-bms-id": _bms_id(),
+        "x-region-code": rc, "x-region-slug": rslug, "x-geohash": gh,
         "x-latitude": lat, "x-longitude": lon, "x-location-selection": "manual", "x-lsid": "",
     }
     params = {"eventCode": event_code, "dateCode": date_code or "", "isDesktop": "true", "regionCode": rc,
@@ -52,9 +60,38 @@ def _api_request(event_code: str, date_code: str, city: str, region_override: st
     return headers, params
 
 
+def _api_v5_request(event_code: str, date_code: str, city: str, region_override: str = "") -> tuple[dict, dict]:
+    rc, rslug, lat, lon, _ = parse.region_for(city, region_override)
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "x-region-code": rc,
+        "x-region-slug": rslug,
+        "x-latitude": lat,
+        "x-longitude": lon,
+        "x-bms-id": _bms_id(),
+        "x-app-code": "WEB",
+        "x-platform-code": "WEB",
+        "x-platform": "WEB",
+    }
+    params = {
+        "etCodes": event_code,
+        "dateCode": date_code or "",
+        "isDesktop": "true",
+        "regionCode": rc,
+        "xLocationShared": "false",
+        "memberId": "",
+        "lsId": "",
+        "subCode": "",
+        "appCode": "WEB",
+        "refEventCode": event_code,
+    }
+    return headers, params
+
+
 class Bms:
     def __init__(self) -> None:
         self._http = httpx.AsyncClient(timeout=20, follow_redirects=True)
+        self._impit = None
         self._pw = None
         self._ctx = None
         self._headless: bool | None = None
@@ -62,12 +99,41 @@ class Bms:
         self.http_blocked = False  # sticky hint: last plain-HTTP call was challenged
         self._browser_uses = 0
 
+    def _get_impit(self):
+        if self._impit is None:
+            try:
+                from impit import AsyncClient as ImpitAsyncClient
+                proxy = os.getenv("BMS_PROXY_URL") or os.getenv("PROXY_URL") or None
+                if proxy and proxy.lower().startswith("socks5://"):
+                    proxy = "socks5h://" + proxy[9:]
+                self._impit = ImpitAsyncClient(browser="chrome", proxy=proxy, timeout=20, follow_redirects=True)
+            except ImportError:
+                self._impit = False
+        return self._impit if self._impit is not False else None
+
     async def aclose(self) -> None:
         await self._http.aclose()
         await self._close_browser()
 
     # ------------------------------------------------------------ HTTP path
     async def _fetch_http(self, event_code: str, date_code: str, city: str, region: str) -> dict:
+        impit_client = self._get_impit()
+        if impit_client is not None:
+            # Prefer BookMyShow's v5 showtimes endpoint with Chrome TLS fingerprint via impit
+            v5_headers, v5_params = _api_v5_request(event_code, date_code, city, region)
+            r5 = await impit_client.get(API_V5_URL, headers=v5_headers, params=v5_params)
+            ctype5 = r5.headers.get("content-type", "")
+            if r5.status_code == 200 and "json" in ctype5:
+                return r5.json()
+            # Also try v4 endpoint via impit if v5 returned non-200 (e.g. empty dateCode on some events)
+            headers, params = _api_request(event_code, date_code, city, region)
+            headers.pop("User-Agent", None)
+            r4 = await impit_client.get(API_URL, headers=headers, params=params)
+            ctype4 = r4.headers.get("content-type", "")
+            if r4.status_code == 200 and "json" in ctype4:
+                return r4.json()
+            raise BlockedError(f"HTTP {r5.status_code} ({ctype5.split(';')[0] or 'no content-type'})")
+
         headers, params = _api_request(event_code, date_code, city, region)
         r = await self._http.get(API_URL, headers=headers, params=params)
         ctype = r.headers.get("content-type", "")
@@ -163,7 +229,21 @@ class Bms:
         if ref:
             return [ref]
         html_all = ""
+        impit_client = self._get_impit()
+        browser_fb = os.getenv("BMS_BROWSER_FALLBACK", "1") != "0"
         for path in (f"/explore/movies-{city}", f"/explore/upcoming-movies-{city}"):
+            if impit_client is not None:
+                try:
+                    r_imp = await impit_client.get(
+                        BASE + path,
+                        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                 "Accept-Language": "en-IN,en;q=0.9"},
+                    )
+                    if r_imp.status_code == 200 and "text/html" in r_imp.headers.get("content-type", ""):
+                        html_all += r_imp.text
+                        continue
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 r = await self._http.get(BASE + path, headers={"User-Agent": UA, "Accept": "text/html"})
                 if r.status_code == 200 and "text/html" in r.headers.get("content-type", ""):
@@ -171,15 +251,16 @@ class Bms:
                     continue
             except httpx.HTTPError:
                 pass
-            async with self.browser_lock:  # fallback: browser
-                ctx = await self._ensure_browser(headless)
-                page = await ctx.new_page()
-                try:
-                    await page.goto(BASE + path, wait_until="domcontentloaded", timeout=60000)
-                    await page.wait_for_timeout(3000)
-                    html_all += await page.content()
-                finally:
-                    await page.close()
+            if browser_fb:
+                async with self.browser_lock:  # fallback: browser
+                    ctx = await self._ensure_browser(headless)
+                    page = await ctx.new_page()
+                    try:
+                        await page.goto(BASE + path, wait_until="domcontentloaded", timeout=60000)
+                        await page.wait_for_timeout(3000)
+                        html_all += await page.content()
+                    finally:
+                        await page.close()
         return parse.rank_movies(parse.movie_links_from_html(html_all), city, query)
 
 

@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+data
+state
+tests
+scripts
+secrets.yml
+.env
+.env.*

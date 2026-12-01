@@ -79,7 +79,13 @@ def make_session(uid: str) -> str:
 
 
 def is_authorized(request: Request) -> bool:
-    return local_direct(request) or bearer_ok(request) or session_user(request) is not None
+    if local_direct(request) or bearer_ok(request) or session_user(request) is not None:
+        return True
+    # When neither BMS_API_TOKEN nor allowed Telegram chat IDs are configured and BMS_PUBLIC_READ=1
+    # (or BMS_OPEN_DASHBOARD=1), allow open dashboard access rather than locking out all users.
+    if os.getenv("BMS_OPEN_DASHBOARD") == "1" and not API_TOKEN and not allowed_ids():
+        return True
+    return False
 
 
 # ---------------------------------------------------------------- one-time codes and links

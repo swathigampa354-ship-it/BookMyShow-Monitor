@@ -186,6 +186,9 @@ def _data(payload: dict) -> dict:
 def parse_movie_info(payload: dict) -> dict:
     info = {"name": "", "language": ""}
     d = _data(payload)
+    header_title = ((d.get("header") or {}).get("title") or {}).get("text")
+    if header_title:
+        info["name"] = str(header_title).strip()
     for w in d.get("topStickyWidgets", []) or []:
         if w.get("type") == "horizontal-text-list":
             for item in w.get("data", []) or []:
@@ -199,6 +202,10 @@ def parse_movie_info(payload: dict) -> dict:
             for item in w.get("data", []) or []:
                 if item.get("styleId") == "bottomsheet-subtitle" and item.get("text"):
                     info["name"] = item["text"]
+    if not info["name"]:
+        meta_title = (((payload or {}).get("metadata") or {}).get("analytics") or {}).get("title")
+        if meta_title:
+            info["name"] = str(meta_title).strip()
     return info
 
 
@@ -214,33 +221,65 @@ def parse_dates(payload: dict) -> list[DateChip]:
     return chips
 
 
+_LABEL_TO_STATUS = {
+    "SOLD OUT": "0",
+    "ALMOST FULL": "1",
+    "FILLING FAST": "2",
+    "AVAILABLE": "3",
+}
+
+
+def _collect_venue_cards(node: object, out: list[dict]) -> list[dict]:
+    if isinstance(node, list):
+        for n in node:
+            _collect_venue_cards(n, out)
+    elif isinstance(node, dict):
+        if node.get("type") == "venue-card":
+            out.append(node)
+        for v in node.values():
+            _collect_venue_cards(v, out)
+    return out
+
+
 def parse_shows(payload: dict) -> list[Show]:
     shows = []
-    for w in _data(payload).get("showtimeWidgets", []) or []:
-        if w.get("type") != "groupList":
-            continue
-        for g in w.get("data", []) or []:
-            if g.get("type") != "venueGroup":
-                continue
-            for card in g.get("data", []) or []:
-                if card.get("type") != "venue-card":
-                    continue
-                addl = card.get("additionalData") or {}
-                for st in card.get("showtimes", []) or []:
-                    sa = st.get("additionalData") or {}
-                    date_code = str(sa.get("showDateCode") or sa.get("dateCode") or "").strip()
-                    if not date_code and re.match(r"^\d{8}", sa.get("cutOffDateTime", "") or ""):
-                        date_code = sa["cutOffDateTime"][:8]
-                    show = Show(
-                        venue_code=addl.get("venueCode", ""), venue_name=addl.get("venueName", "Unknown"),
-                        session_id=str(sa.get("sessionId", "")), date_code=date_code,
-                        time=st.get("title", ""), time_code=str(sa.get("showTimeCode", "")),
-                        screen_attr=st.get("screenAttr", "") or sa.get("attributes", "") or "",
-                    )
-                    for cat in sa.get("categories", []) or []:
-                        show.categories.append(Category(cat.get("priceDesc", ""), str(cat.get("curPrice", "0")),
-                                                        str(cat.get("availStatus", ""))))
-                    shows.append(show)
+    cards = _collect_venue_cards(_data(payload).get("showtimeWidgets") or [], [])
+    for card in cards:
+        addl = card.get("additionalData") or {}
+        raw_showtimes: list[dict] = list(card.get("showtimes") or [])
+        for sec in card.get("showtimesSections") or []:
+            raw_showtimes.extend(sec.get("showtimes") or [])
+        for st in raw_showtimes:
+            sa = st.get("additionalData") or {}
+            date_code = str(sa.get("showDateCode") or sa.get("dateCode") or "").strip()
+            if not date_code and re.match(r"^\d{8}", sa.get("cutOffDateTime", "") or ""):
+                date_code = sa["cutOffDateTime"][:8]
+            show = Show(
+                venue_code=addl.get("venueCode", ""), venue_name=addl.get("venueName", "Unknown"),
+                session_id=str(sa.get("sessionId", "")), date_code=date_code,
+                time=st.get("title", "") or sa.get("showTime", ""), time_code=str(sa.get("showTimeCode", "")),
+                screen_attr=st.get("screenAttr", "") or sa.get("attributes", "") or "",
+            )
+            cats = sa.get("categories") or []
+            if cats:
+                for cat in cats:
+                    show.categories.append(Category(cat.get("priceDesc", ""), str(cat.get("curPrice", "0")),
+                                                    str(cat.get("availStatus", ""))))
+            else:
+                # v5 format: seat tiers live in customGestureCTA.additionalData.bottomSheetData.widgets
+                bs_widgets = (((st.get("customGestureCTA") or {}).get("additionalData") or {})
+                              .get("bottomSheetData") or {}).get("widgets") or []
+                for bw in bs_widgets:
+                    vd = bw.get("variableData") or {}
+                    seat_type = vd.get("seatType")
+                    if not seat_type:
+                        continue
+                    raw_cost = re.sub(r"[^\d.]", "", str(vd.get("seatCost") or ""))
+                    price_str = raw_cost or "0"
+                    avail_word = str(vd.get("seatAvalibility") or "").strip().upper()
+                    status_code = _LABEL_TO_STATUS.get(avail_word, str(sa.get("availStatus", "3")))
+                    show.categories.append(Category(str(seat_type), price_str, status_code))
+            shows.append(show)
     return shows
 
 
