@@ -126,7 +126,17 @@ class Bms:
             ctype5 = r5.headers.get("content-type", "")
             if r5.status_code == 200 and "json" in ctype5:
                 return r5.json()
-            # Also try v4 endpoint via impit if v5 returned non-200 (e.g. empty dateCode on some events)
+            # On v5, empty dateCode can return 400 on some events; automatically retry with today's IST date
+            if not date_code:
+                from datetime import datetime, timedelta, timezone
+                ist_today = datetime.now(timezone(timedelta(minutes=330))).strftime("%Y%m%d")
+                v5_headers2, v5_params2 = _api_v5_request(event_code, ist_today, city, region)
+                v5_qs2 = str(httpx.QueryParams(v5_params2))
+                r5_today = await impit_client.get(f"{API_V5_URL}?{v5_qs2}", headers=v5_headers2)
+                ctype5_t = r5_today.headers.get("content-type", "")
+                if r5_today.status_code == 200 and "json" in ctype5_t:
+                    return r5_today.json()
+            # Also try v4 endpoint via impit if v5 returned non-200
             headers, params = _api_request(event_code, date_code, city, region)
             headers.pop("User-Agent", None)
             v4_qs = str(httpx.QueryParams(params))
@@ -299,12 +309,16 @@ async def check(bms: Bms, *, event_code: str, city: str, slug: str = "", theatre
     info = parse.parse_movie_info(first.payload)
     chips = parse.parse_dates(first.payload)
     shows = parse.parse_shows(first.payload)
-    fetched_dates = {s.date_code for s in shows}
+    first_dc = str(((first.payload.get("data") or {}).get("additionalData") or {}).get("dateCode") or "")
+    fetched_dates = {s.date_code for s in shows if s.date_code}
+    if first_dc:
+        fetched_dates.add(first_dc)
     scanned = set(fetched_dates)
     wanted = {d.strip() for d in dates.split(",") if d.strip()}
     todo = [c.date_code for c in chips if c.status == "BOOKABLE" and c.date_code not in fetched_dates
             and (not wanted or c.date_code in wanted)]
-    for dc in todo[: max(0, max_dates - 1)]:
+    extra_wanted = [d for d in sorted(wanted) if d not in fetched_dates and d not in todo and not chips]
+    for dc in (todo + extra_wanted)[: max(0, max_dates - 1)]:
         try:
             more = await bms.showtimes(event_code, dc, city, slug=slug, region=region,
                                        browser_fallback=browser_fallback, headless=headless)
