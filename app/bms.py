@@ -121,14 +121,16 @@ class Bms:
         if impit_client is not None:
             # Prefer BookMyShow's v5 showtimes endpoint with Chrome TLS fingerprint via impit
             v5_headers, v5_params = _api_v5_request(event_code, date_code, city, region)
-            r5 = await impit_client.get(API_V5_URL, headers=v5_headers, params=v5_params)
+            v5_qs = str(httpx.QueryParams(v5_params))
+            r5 = await impit_client.get(f"{API_V5_URL}?{v5_qs}", headers=v5_headers)
             ctype5 = r5.headers.get("content-type", "")
             if r5.status_code == 200 and "json" in ctype5:
                 return r5.json()
             # Also try v4 endpoint via impit if v5 returned non-200 (e.g. empty dateCode on some events)
             headers, params = _api_request(event_code, date_code, city, region)
             headers.pop("User-Agent", None)
-            r4 = await impit_client.get(API_URL, headers=headers, params=params)
+            v4_qs = str(httpx.QueryParams(params))
+            r4 = await impit_client.get(f"{API_URL}?{v4_qs}", headers=headers)
             ctype4 = r4.headers.get("content-type", "")
             if r4.status_code == 200 and "json" in ctype4:
                 return r4.json()
